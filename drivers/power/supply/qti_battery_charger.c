@@ -647,6 +647,48 @@ static void handle_message(struct battery_chg_dev *bcdev, void *data,
 
 static struct power_supply_desc usb_psy_desc;
 
+#ifndef CONFIG_MI_CHARGER_M81
+/* Navigation mode stops battery charging while keeping the USB input active. */
+static int set_navigation_mode(struct battery_chg_dev *bcdev, bool pause)
+{
+	if (atomic_read(&bcdev->state) != PMIC_GLINK_STATE_UP)
+		return -ENOTCONN;
+	return write_property_id(bcdev, &bcdev->psy_list[PSY_TYPE_XM],
+				 XM_PROP_SMART_CHG, pause ? 0x3 : 0x2);
+}
+
+/* Caller holds bypass_lock. Restore the latest charge-control request. */
+static int release_manual_bypass(struct battery_chg_dev *bcdev)
+{
+	int rc = set_navigation_mode(bcdev, bcdev->policy_paused);
+
+	bcdev->bypass_release_pending = !!rc;
+	if (!rc)
+		WRITE_ONCE(bcdev->manual_bypass, false);
+	return rc;
+}
+
+static void refresh_manual_bypass(struct battery_chg_dev *bcdev, bool reconnect)
+{
+	struct psy_state *usb = &bcdev->psy_list[PSY_TYPE_USB];
+	int rc = 0;
+
+	mutex_lock(&bcdev->bypass_lock);
+	if (bcdev->bypass_release_pending) {
+		rc = release_manual_bypass(bcdev);
+	} else if (bcdev->manual_bypass) {
+		rc = read_property_id(bcdev, usb, USB_ONLINE);
+		if (!rc && !usb->prop[USB_ONLINE])
+			rc = release_manual_bypass(bcdev);
+		else if (!rc && reconnect)
+			rc = set_navigation_mode(bcdev, true);
+	}
+	mutex_unlock(&bcdev->bypass_lock);
+	if (rc)
+		dev_warn_ratelimited(bcdev->dev, "Failed to refresh manual bypass: %d\n", rc);
+}
+#endif
+
 static void battery_chg_update_usb_type_work(struct work_struct *work)
 {
 	struct battery_chg_dev *bcdev = container_of(work,
@@ -654,6 +696,9 @@ static void battery_chg_update_usb_type_work(struct work_struct *work)
 	struct psy_state *pst = &bcdev->psy_list[PSY_TYPE_USB];
 	int rc;
 
+#ifndef CONFIG_MI_CHARGER_M81
+	refresh_manual_bypass(bcdev, false);
+#endif
 	rc = read_property_id(bcdev, pst, USB_ADAP_TYPE);
 	if (rc < 0) {
 		pr_err("Failed to read USB_ADAP_TYPE rc=%d\n", rc);
@@ -1403,6 +1448,60 @@ static int battery_psy_set_charge_current(struct battery_chg_dev *bcdev,
 	return rc;
 }
 
+#ifndef CONFIG_MI_CHARGER_M81
+static bool battery_chg_is_bypass_active(struct battery_chg_dev *bcdev)
+{
+	struct psy_state *xm_pst = &bcdev->psy_list[PSY_TYPE_XM];
+	struct psy_state *usb_pst = &bcdev->psy_list[PSY_TYPE_USB];
+	struct psy_state *wls_pst = &bcdev->psy_list[PSY_TYPE_WLS];
+	int rc;
+
+	rc = read_property_id(bcdev, xm_pst, XM_PROP_SMART_CHG);
+	if (rc < 0 || !(xm_pst->prop[XM_PROP_SMART_CHG] & BIT(1)))
+		return false;
+
+	if (!read_property_id(bcdev, usb_pst, USB_ONLINE) &&
+	    usb_pst->prop[USB_ONLINE])
+		return true;
+
+	if (bcdev->psy_list[PSY_TYPE_WLS].psy &&
+	    !read_property_id(bcdev, wls_pst, WLS_ONLINE) &&
+	    wls_pst->prop[WLS_ONLINE])
+		return true;
+
+	return false;
+}
+
+static ssize_t charging_state_show(struct device *dev,
+				   struct device_attribute *attr, char *buf)
+{
+	struct power_supply *psy = to_power_supply(dev);
+	struct battery_chg_dev *bcdev = power_supply_get_drvdata(psy);
+	/*
+	 * Matches android.hardware.health.BatteryChargingState:
+	 * 1 = NORMAL, 4 = LONG_LIFE (triggers Battery Defender shield UI).
+	 */
+	int state = battery_chg_is_bypass_active(bcdev) ? 4 : 1;
+
+	return sysfs_emit(buf, "%d\n", state);
+}
+static DEVICE_ATTR_RO(charging_state);
+
+static struct attribute *battery_psy_attrs[] = {
+	&dev_attr_charging_state.attr,
+	NULL,
+};
+
+static const struct attribute_group battery_psy_attr_group = {
+	.attrs = battery_psy_attrs,
+};
+
+static const struct attribute_group *battery_psy_attr_groups[] = {
+	&battery_psy_attr_group,
+	NULL,
+};
+#endif
+
 static int battery_psy_get_prop(struct power_supply *psy,
 		enum power_supply_property prop,
 		union power_supply_propval *pval)
@@ -1454,6 +1553,11 @@ static int battery_psy_get_prop(struct power_supply *psy,
 		if (pval->intval == POWER_SUPPLY_STATUS_CHARGING &&
 			bcdev->report_power_absent)
 			pval->intval = POWER_SUPPLY_STATUS_DISCHARGING;
+#ifndef CONFIG_MI_CHARGER_M81
+		else if (pval->intval == POWER_SUPPLY_STATUS_CHARGING &&
+			battery_chg_is_bypass_active(bcdev))
+			pval->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
+#endif
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_COUNTER:
 		pval->intval = pst->prop[prop_id] * 1000;
@@ -1676,11 +1780,15 @@ static int battery_chg_init_psy(struct battery_chg_dev *bcdev)
 
 	psy_cfg.drv_data = bcdev;
 	psy_cfg.of_node = bcdev->dev->of_node;
+#ifndef CONFIG_MI_CHARGER_M81
+	psy_cfg.attr_grp = battery_psy_attr_groups;
+#endif
 
 	bcdev->psy_list[PSY_TYPE_BATTERY].psy =
 		devm_power_supply_register(bcdev->dev,
 						bcdev->match_data->batt_psy_desc,
 						&psy_cfg);
+	psy_cfg.attr_grp = NULL;
 	if (IS_ERR(bcdev->psy_list[PSY_TYPE_BATTERY].psy)) {
 		rc = PTR_ERR(bcdev->psy_list[PSY_TYPE_BATTERY].psy);
 		bcdev->psy_list[PSY_TYPE_BATTERY].psy = NULL;
@@ -1731,6 +1839,9 @@ static void battery_chg_subsys_up_work(struct work_struct *work)
 	 */
 	msleep(200);
 
+#ifndef CONFIG_MI_CHARGER_M81
+	refresh_manual_bypass(bcdev, true);
+#endif
 	if (bcdev->last_fcc_ua) {
 		rc = __battery_psy_set_charge_current(bcdev,
 				bcdev->last_fcc_ua);
@@ -2434,8 +2545,8 @@ static ssize_t battery_parallel_cell_count_show(const struct class *c,
 static CLASS_ATTR_RO(battery_parallel_cell_count);
 
 static ssize_t charging_enabled_store(const struct class *c,
-                                      const struct class_attribute *attr,
-                                      const char *buf, size_t count)
+				      const struct class_attribute *attr,
+				      const char *buf, size_t count)
 {
 	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
 						battery_class);
@@ -2444,6 +2555,24 @@ static ssize_t charging_enabled_store(const struct class *c,
 
 	if (kstrtobool(buf, &val))
 		return -EINVAL;
+
+#ifndef CONFIG_MI_CHARGER_M81
+	mutex_lock(&bcdev->bypass_lock);
+	if (bcdev->manual_bypass) {
+		bcdev->policy_paused = !val;
+		rc = 0;
+	} else {
+		rc = set_navigation_mode(bcdev, !val);
+	}
+	mutex_unlock(&bcdev->bypass_lock);
+	if (rc < 0)
+		return rc;
+
+	if (bcdev->psy_list[PSY_TYPE_BATTERY].psy)
+		power_supply_changed(bcdev->psy_list[PSY_TYPE_BATTERY].psy);
+
+	return count;
+#endif
 
 	if (val) {
 		/*
@@ -2472,16 +2601,89 @@ static ssize_t charging_enabled_store(const struct class *c,
 }
 
 static ssize_t charging_enabled_show(const struct class *c,
-                                     const struct class_attribute *attr,
-                                     char *buf)
+				     const struct class_attribute *attr, char *buf)
 {
 	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
 						battery_class);
-	bool val = !bcdev->restrict_chg_en && bcdev->restrict_fcc_ua;
+	bool val;
+#ifndef CONFIG_MI_CHARGER_M81
+	struct psy_state *pst = &bcdev->psy_list[PSY_TYPE_XM];
+	int rc;
+
+	mutex_lock(&bcdev->bypass_lock);
+	if (bcdev->manual_bypass) {
+		val = !bcdev->policy_paused;
+		rc = 0;
+	} else {
+		rc = read_property_id(bcdev, pst, XM_PROP_SMART_CHG);
+		val = !(pst->prop[XM_PROP_SMART_CHG] & BIT(1));
+	}
+	mutex_unlock(&bcdev->bypass_lock);
+	if (rc < 0)
+		return rc;
+#else
+	val = !bcdev->restrict_chg_en && bcdev->restrict_fcc_ua;
+#endif
 
 	return scnprintf(buf, PAGE_SIZE, "%d\n", val);
 }
 static CLASS_ATTR_RW(charging_enabled);
+
+#ifndef CONFIG_MI_CHARGER_M81
+static ssize_t manual_bypass_show(const struct class *c, const struct class_attribute *attr,
+				  char *buf)
+{
+	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
+						     battery_class);
+
+	return sysfs_emit(buf, "%d\n", READ_ONCE(bcdev->manual_bypass));
+}
+
+static ssize_t manual_bypass_store(const struct class *c, const struct class_attribute *attr,
+				   const char *buf, size_t count)
+{
+	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
+						     battery_class);
+	struct psy_state *usb = &bcdev->psy_list[PSY_TYPE_USB];
+	struct psy_state *xm = &bcdev->psy_list[PSY_TYPE_XM];
+	bool enable;
+	int rc = 0;
+
+	if (kstrtobool(buf, &enable))
+		return -EINVAL;
+
+	mutex_lock(&bcdev->bypass_lock);
+	if (enable == bcdev->manual_bypass)
+		goto out;
+	if (!enable) {
+		rc = release_manual_bypass(bcdev);
+		goto out;
+	}
+
+	rc = read_property_id(bcdev, usb, USB_ONLINE);
+	if (rc)
+		goto out;
+	if (!usb->prop[USB_ONLINE]) {
+		rc = -ENODEV;
+		goto out;
+	}
+	rc = read_property_id(bcdev, xm, XM_PROP_SMART_CHG);
+	if (rc)
+		goto out;
+	bcdev->policy_paused = !!(xm->prop[XM_PROP_SMART_CHG] & BIT(1));
+	rc = set_navigation_mode(bcdev, true);
+	if (!rc)
+		WRITE_ONCE(bcdev->manual_bypass, true);
+out:
+	mutex_unlock(&bcdev->bypass_lock);
+	if (rc)
+		return rc;
+	if (bcdev->psy_list[PSY_TYPE_BATTERY].psy)
+		power_supply_changed(bcdev->psy_list[PSY_TYPE_BATTERY].psy);
+	return count;
+}
+static CLASS_ATTR_RW(manual_bypass);
+#endif
 
 static struct attribute *battery_class_attrs[] = {
 	&class_attr_soh.attr,
@@ -2504,6 +2706,9 @@ static struct attribute *battery_class_attrs[] = {
 	&class_attr_usb_typec_compliant.attr,
 	&class_attr_charge_control_en.attr,
 	&class_attr_battery_parallel_cell_count.attr,
+#ifndef CONFIG_MI_CHARGER_M81
+	&class_attr_manual_bypass.attr,
+#endif
 	&class_attr_charging_enabled.attr,
 	NULL,
 };
@@ -3097,6 +3302,9 @@ static int battery_chg_probe(struct platform_device *pdev)
 	bcdev->psy_list[PSY_TYPE_XM].version =
 		devm_kzalloc(&pdev->dev, MAX_STR_LEN, GFP_KERNEL);
 
+#ifndef CONFIG_MI_CHARGER_M81
+	mutex_init(&bcdev->bypass_lock);
+#endif
 	mutex_init(&bcdev->rw_lock);
 	init_rwsem(&bcdev->state_sem);
 	init_completion(&bcdev->ack);
